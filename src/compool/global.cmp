@@ -1,0 +1,95 @@
+START
+%
+%   global.cmp -- COMPOOL: shared state across all stormcrow subsystems.
+%
+%   The COMPOOL is the single coordination point between the dispatcher
+%   (50 Hz major frame), the 1553 bus controller, the sensor fusion
+%   thread, and the weapon-delivery solver.
+%
+%   ALL items are accessed under the implicit single-writer/multiple-
+%   reader convention of MIL-STD-1589C section 6.4.  Writers MUST hold
+%   COMPOOL_LOCK; readers MAY take a snapshot without locking provided
+%   they re-read COMPOOL_GEN before and after and discard the snapshot
+%   if the value changed.
+%
+COMPOOL "GLOBAL";
+
+    ITEM COMPOOL_GEN     U 32;        % monotonic generation counter
+    ITEM COMPOOL_LOCK    B;           % writer mutex (test-and-set)
+    ITEM COMPOOL_EPOCH_DAY U 32;      % UTC day-of-year at OFP power-up
+
+    %
+    %  ----- Aircraft state vector (navigation truth, INS-blended) -----
+    %
+    ITEM AC_LAT          F;           % geodetic latitude, RADIANS
+    ITEM AC_LON          F;           % geodetic longitude, RADIANS
+    ITEM AC_HAE          F;           % height above ellipsoid, METRES
+
+    ITEM AC_VN           F;           % NED velocity north, m/s
+    ITEM AC_VE           F;           % NED velocity east,  m/s
+    ITEM AC_VD           F;           % NED velocity down,  m/s
+
+    ITEM AC_ROLL         F;           % body roll,  RADIANS  (+right wing down)
+    ITEM AC_PITCH        F;           % body pitch, RADIANS  (+nose up)
+    ITEM AC_YAW          F;           % body yaw,   RADIANS  (+nose right)
+
+    ITEM AC_TAS          F;           % true airspeed, m/s
+    ITEM AC_MACH         F;
+    ITEM AC_AOA          F;           % angle of attack, RADIANS
+    ITEM AC_GLOAD        F;           % normal load factor, g
+
+    %
+    %  ----- Atmosphere -----
+    %
+    ITEM ATM_RHO         F;           % air density at AC altitude, kg/m^3
+    ITEM ATM_T           F;           % static air temperature, KELVIN
+    ITEM ATM_P           F;           % static pressure, Pa
+    ITEM WIND_N          F;           % wind north component, m/s
+    ITEM WIND_E          F;           % wind east  component, m/s
+
+    %
+    %  ----- Time -----
+    %
+    %  TAI seconds since midnight UTC of COMPOOL_EPOCH_DAY.  Wraps at
+    %  86400; subsystems that need monotonic time across midnight must
+    %  read COMPOOL_EPOCH_DAY first.
+    %
+    ITEM SYS_TIME        F;           % seconds, single precision
+
+    %
+    %  ----- Track table -----
+    %
+    %  Up to 32 sensor tracks.  Index 0 is reserved for the prioritized
+    %  primary track (see fusion.jov).  Free slots are marked by
+    %  TRK_VALID = FALSE.
+    %
+    TABLE TRK 32;
+        ITEM TRK_ID       U 16;
+        ITEM TRK_VALID    B;
+        ITEM TRK_X        F;          % ECEF X, metres
+        ITEM TRK_Y        F;          % ECEF Y, metres
+        ITEM TRK_Z        F;          % ECEF Z, metres
+        ITEM TRK_VX       F;
+        ITEM TRK_VY       F;
+        ITEM TRK_VZ       F;
+        ITEM TRK_T_UPDATE F;          % time of last update, SYS_TIME units
+        ITEM TRK_QUALITY  U 8;        % 0..255, higher = better
+    END
+
+    %
+    %  ----- Selected weapon / delivery state -----
+    %
+    ITEM WPN_SELECTED    U 8;         % weapon station index, 1..7
+    ITEM WPN_TYPE_CODE   U 16;        % see ballistic table key
+    ITEM WPN_RELEASED    B;
+    ITEM WPN_TOF         F;           % computed time of fall, seconds
+    ITEM WPN_IMPACT_LAT  F;           % CCIP impact lat, RADIANS
+    ITEM WPN_IMPACT_LON  F;           % CCIP impact lon, RADIANS
+
+    %
+    %  ----- BIT (built-in-test) -----
+    %
+    ITEM BIT_FLAGS       U 32;        % bitfield; see bit.jov
+    ITEM BIT_LAST_FAULT  U 16;
+
+TERM

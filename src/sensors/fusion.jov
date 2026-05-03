@@ -1,0 +1,158 @@
+START
+%
+%   fusion.jov -- Multi-sensor track fusion / correlation.
+%
+%   Inputs arrive on the 1553 bus from radar (RT 7), IRST (RT 9), and
+%   datalink (RT 14).  Each report is converted to ECEF and either
+%   correlates with an existing track in the COMPOOL TRK table or opens
+%   a new track.  Tracks not updated for FUSION_TIMEOUT seconds are
+%   pruned.
+%
+%   The track table TRK has 32 slots.  Slot 0 is reserved for the
+%   prioritized primary track which the weapon-delivery solver reads.
+%   Open / close of slots 1..31 is protected by the COMPOOL writer
+%   convention; updates to slot 0 are atomic with respect to the
+%   dispatcher because they happen entirely within a single minor frame.
+%
+COMPOOL "GLOBAL";
+
+CONSTANT
+    FUSION_TIMEOUT  F = 6.0;          % seconds since last update
+    GATE_M          F = 250.0;        % positional correlation gate, metres
+END
+
+%
+%   FUSION_FIND_OR_OPEN
+%
+%   Search the TRK table for an existing track within GATE_M of the
+%   reported ECEF position.  Returns the index of the matched track or
+%   the first free slot.  Returns 0xFFFF when the table is full.
+%
+PROC FUSION_FIND_OR_OPEN(EX: F; EY: F; EZ: F) U 16;
+BEGIN
+    ITEM I    U 16;
+    ITEM FREE U 16;
+    ITEM DX   F;
+    ITEM DY   F;
+    ITEM DZ   F;
+    ITEM D2   F;
+    ITEM G2   F;
+
+    FREE = 65535;
+    G2 = GATE_M * GATE_M;
+
+    FOR I: 0 BY 1 WHILE I < 32;
+        IF TRK(I).TRK_VALID;
+            DX = TRK(I).TRK_X - EX;
+            DY = TRK(I).TRK_Y - EY;
+            DZ = TRK(I).TRK_Z - EZ;
+            D2 = DX*DX + DY*DY + DZ*DZ;
+            IF D2 < G2;
+                RETURN I;
+            END;
+        ELSE;
+            IF FREE = 65535;
+                FREE = I;
+            END;
+        END;
+    END;
+    RETURN FREE;
+END
+
+%
+%   FUSION_UPDATE
+%
+%   Apply a sensor report.  All inputs already in ECEF metres.  The
+%   call is non-blocking; on table-full we silently discard the report
+%   and increment BIT_LAST_FAULT (see bit.jov fault code FUSE_TBL_FULL).
+%
+PROC FUSION_UPDATE(EX: F; EY: F; EZ: F;
+                   VX: F; VY: F; VZ: F;
+                   ID: U 16; QUALITY: U 8);
+BEGIN
+    ITEM IDX U 16;
+
+    IDX = FUSION_FIND_OR_OPEN(EX, EY, EZ);
+    IF IDX = 65535;
+        BIT_LAST_FAULT = 1;            % FUSE_TBL_FULL
+        RETURN;
+    END;
+
+    %  Record the report.  Single writer (the fusion task) so no lock.
+    TRK(IDX).TRK_ID       = ID;
+    TRK(IDX).TRK_X        = EX;
+    TRK(IDX).TRK_Y        = EY;
+    TRK(IDX).TRK_Z        = EZ;
+    TRK(IDX).TRK_VX       = VX;
+    TRK(IDX).TRK_VY       = VY;
+    TRK(IDX).TRK_VZ       = VZ;
+    TRK(IDX).TRK_QUALITY  = QUALITY;
+    TRK(IDX).TRK_T_UPDATE = SYS_TIME;
+    TRK(IDX).TRK_VALID    = TRUE;
+END
+
+%
+%   FUSION_PRUNE
+%
+%   Drop tracks that have not been updated within FUSION_TIMEOUT seconds.
+%   Called once per major frame from the dispatcher.
+%
+PROC FUSION_PRUNE;
+BEGIN
+    ITEM I  U 16;
+    ITEM DT F;
+
+    FOR I: 0 BY 1 WHILE I < 32;
+        IF TRK(I).TRK_VALID;
+            DT = SYS_TIME - TRK(I).TRK_T_UPDATE;
+            IF DT > FUSION_TIMEOUT;
+                TRK(I).TRK_VALID = FALSE;
+            END;
+        END;
+    END;
+END
+
+%
+%   FUSION_PROMOTE_PRIMARY
+%
+%   Pick the highest-quality track and copy it into slot 0 so weapon
+%   delivery has a stable, low-latency primary target reference.
+%
+PROC FUSION_PROMOTE_PRIMARY;
+BEGIN
+    ITEM I    U 16;
+    ITEM BEST U 16;
+    ITEM BQ   U 8;
+
+    BEST = 65535;
+    BQ   = 0;
+
+    FOR I: 1 BY 1 WHILE I < 32;
+        IF TRK(I).TRK_VALID;
+            IF TRK(I).TRK_QUALITY > BQ;
+                BEST = I;
+                BQ   = TRK(I).TRK_QUALITY;
+            END;
+        END;
+    END;
+
+    IF BEST = 65535;
+        TRK(0).TRK_VALID = FALSE;
+        RETURN;
+    END;
+
+    %  Copy fields.  Reading and writing happen on the same task so the
+    %  primary track is internally consistent without taking the lock.
+    TRK(0).TRK_ID       = TRK(BEST).TRK_ID;
+    TRK(0).TRK_X        = TRK(BEST).TRK_X;
+    TRK(0).TRK_Y        = TRK(BEST).TRK_Y;
+    TRK(0).TRK_Z        = TRK(BEST).TRK_Z;
+    TRK(0).TRK_VX       = TRK(BEST).TRK_VX;
+    TRK(0).TRK_VY       = TRK(BEST).TRK_VY;
+    TRK(0).TRK_VZ       = TRK(BEST).TRK_VZ;
+    TRK(0).TRK_QUALITY  = TRK(BEST).TRK_QUALITY;
+    TRK(0).TRK_T_UPDATE = TRK(BEST).TRK_T_UPDATE;
+    TRK(0).TRK_VALID    = TRUE;
+END
+
+TERM

@@ -1,0 +1,175 @@
+START
+%
+%   geo.jov -- WGS-84 geodetic / great-circle helpers.
+%
+%   All public entry points take and return RADIANS unless the parameter
+%   name ends in _DEG.  Distances are metres.  Bearings are measured
+%   clockwise from true north on the interval [0, 2*PI).
+%
+COMPOOL "GLOBAL";
+
+CONSTANT
+    PI         F = 3.14159265358979;
+    TWOPI      F = 6.28318530717958;
+    DEG2RAD    F = 0.01745329251994;
+    RAD2DEG    F = 57.2957795130823;
+    %
+    %  WGS-84 defining parameters (NIMA TR8350.2, 4th edition).
+    %
+    WGS_A      F = 6378137.0;            % semi-major axis, metres
+    WGS_F      F = 298.257223563;        % flattening (1/f)
+    WGS_E2     F = 0.00669437999014;     % first eccentricity squared
+    WGS_R_MEAN F = 6371008.8;            % mean Earth radius, metres
+END
+
+%
+%   GEO_GREAT_CIRCLE_DIST
+%
+%   Compute the great-circle distance between two geodetic points using
+%   the haversine formulation.  Numerically stable for short distances.
+%
+%   IN:  LAT1, LON1, LAT2, LON2  (radians)
+%   OUT: distance in metres along a sphere of radius WGS_R_MEAN.
+%
+PROC GEO_GREAT_CIRCLE_DIST(LAT1: F; LON1: F; LAT2: F; LON2: F) F;
+BEGIN
+    ITEM DLAT  F;
+    ITEM DLON  F;
+    ITEM A     F;
+    ITEM C     F;
+
+    DLAT = LAT2 - LAT1;
+    DLON = LON2 - LON1;
+
+    %  haversine(theta) = sin^2(theta/2)
+    A = SIN(DLAT * 0.5) * SIN(DLAT * 0.5)
+      + COS(LAT1) * COS(LAT1)
+      * SIN(DLON * 0.5) * SIN(DLON * 0.5);
+
+    %  2*atan2(sqrt(a), sqrt(1-a)) is the canonical haversine final step.
+    C = 2.0 * ATAN2(SQRT(A), SQRT(1.0 - A));
+
+    RETURN WGS_R_MEAN * C;
+END
+
+%
+%   GEO_INITIAL_BEARING
+%
+%   Initial true bearing from point 1 to point 2 along a great circle.
+%   Returned in [0, 2*PI).
+%
+PROC GEO_INITIAL_BEARING(LAT1: F; LON1: F; LAT2: F; LON2: F) F;
+BEGIN
+    ITEM DLON  F;
+    ITEM Y     F;
+    ITEM X     F;
+    ITEM B     F;
+
+    DLON = LON2 - LON1;
+    Y = SIN(DLON) * COS(LAT2);
+    X = COS(LAT1) * SIN(LAT2)
+      - SIN(LAT1) * COS(LAT2) * COS(DLON);
+
+    B = ATAN2(Y, X);
+    %  Normalise into [0, 2*PI).
+    IF B < 0.0;
+        B = B + TWOPI;
+    END;
+    RETURN B;
+END
+
+%
+%   GEO_LLH_TO_ECEF
+%
+%   Convert geodetic (lat, lon, height-above-ellipsoid) to ECEF (X, Y, Z)
+%   using the WGS-84 ellipsoid.
+%
+PROC GEO_LLH_TO_ECEF(LAT: F; LON: F; H: F;
+                     OUT X: F; OUT Y: F; OUT Z: F);
+BEGIN
+    ITEM SL F;
+    ITEM CL F;
+    ITEM SO F;
+    ITEM CO F;
+    ITEM N  F;
+
+    SL = SIN(LAT);
+    CL = COS(LAT);
+    SO = SIN(LON);
+    CO = COS(LON);
+
+    %  N = a / sqrt(1 - e^2 * sin^2(lat))   (radius of curvature in
+    %  prime vertical).
+    N = WGS_A / SQRT(1.0 - WGS_E2 * SL * SL);
+
+    X = (N + H) * CL * CO;
+    Y = (N + H) * CL * SO;
+    Z = (N * (1.0 - WGS_E2) + H) * SL;
+END
+
+%
+%   GEO_ECEF_TO_LLH
+%
+%   Inverse of GEO_LLH_TO_ECEF using Bowring's closed-form approximation
+%   (one iteration is sufficient for sub-millimetre accuracy at flight
+%   altitudes).
+%
+PROC GEO_ECEF_TO_LLH(X: F; Y: F; Z: F;
+                     OUT LAT: F; OUT LON: F; OUT H: F);
+BEGIN
+    ITEM P  F;
+    ITEM TH F;
+    ITEM EP2 F;       % second eccentricity squared
+    ITEM B  F;        % semi-minor
+    ITEM SL F;
+    ITEM CL F;
+    ITEM N  F;
+
+    B   = WGS_A * (1.0 - 1.0 / WGS_F);
+    EP2 = WGS_E2 / (1.0 - WGS_E2);
+
+    P  = SQRT(X*X + Y*Y);
+    TH = ATAN2(Z * WGS_A, P * B);
+
+    LAT = ATAN2(Z + EP2 * B * SIN(TH) * SIN(TH) * SIN(TH),
+                P - WGS_E2 * WGS_A * COS(TH) * COS(TH) * COS(TH));
+    LON = ATAN2(Y, X);
+
+    SL = SIN(LAT);
+    CL = COS(LAT);
+    N  = WGS_A / SQRT(1.0 - WGS_E2 * SL * SL);
+    H  = P / CL - N;
+END
+
+%
+%   GEO_DESTINATION
+%
+%   Given a start point, an initial bearing and a great-circle distance,
+%   compute the destination point.  Spherical Earth (radius WGS_R_MEAN).
+%
+PROC GEO_DESTINATION(LAT1: F; LON1: F; BRG: F; DIST: F;
+                     OUT LAT2: F; OUT LON2: F);
+BEGIN
+    ITEM AD F;        % angular distance (rad)
+    ITEM SAD F;
+    ITEM CAD F;
+
+    AD  = DIST / WGS_R_MEAN;
+    SAD = SIN(AD);
+    CAD = COS(AD);
+
+    LAT2 = ASIN(SIN(LAT1) * CAD
+              + COS(LAT1) * SAD * COS(BRG));
+
+    LON2 = LON1 + ATAN2(SIN(BRG) * SAD * COS(LAT1),
+                        CAD - SIN(LAT1) * SIN(LAT2));
+
+    %  Normalise longitude into (-PI, PI].
+    IF LON2 > PI;
+        LON2 = LON2 - TWOPI;
+    ELSEIF LON2 < -PI;
+        LON2 = LON2 + TWOPI;
+    END;
+END
+
+TERM

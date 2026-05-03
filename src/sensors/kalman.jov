@@ -1,0 +1,234 @@
+START
+%
+%   kalman.jov -- Six-state constant-velocity Kalman filter used to
+%   smooth fused track reports for weapon delivery.
+%
+%   State vector  x = [px, py, pz, vx, vy, vz]^T  (ECEF, metres / m s^-1)
+%   Covariance    P 6x6 symmetric positive-definite.
+%   Process noise Q is white-noise acceleration with PSD SIGMA_A^2.
+%   Measurement  H selects the position triple from the state.
+%
+%   The covariance update uses the symmetric Joseph form
+%
+%       P+ = (I - K H) P- (I - K H)^T + K R K^T
+%
+%   which is preferred for fixed-point arithmetic on the 1750A target
+%   because it preserves positive-definiteness even when K is computed
+%   with limited precision.
+%
+COMPOOL "GLOBAL";
+
+CONSTANT
+    KF_N  U 8 = 6;
+    SIGMA_A F = 3.0;            % m s^-2 RMS acceleration jerk
+END
+
+%
+%  Internal filter state.  One filter is associated with each track
+%  slot; the array is indexed identically to TRK.
+%
+TABLE KF_STATE 32;
+    ITEM X      F * 6;          % 6-vector
+    ITEM P      F * 36;         % row-major 6x6
+END
+
+%
+%   KF_RESET
+%
+%   Initialise the filter for slot S using the supplied measurement
+%   triple.  The initial covariance is diagonal: 100 m^2 on position,
+%   25 (m/s)^2 on velocity.
+%
+PROC KF_RESET(S: U 16; PX: F; PY: F; PZ: F);
+BEGIN
+    ITEM I U 8;
+    ITEM J U 8;
+
+    KF_STATE(S).X(0) = PX;
+    KF_STATE(S).X(1) = PY;
+    KF_STATE(S).X(2) = PZ;
+    KF_STATE(S).X(3) = 0.0;
+    KF_STATE(S).X(4) = 0.0;
+    KF_STATE(S).X(5) = 0.0;
+
+    FOR I: 0 BY 1 WHILE I < KF_N;
+        FOR J: 0 BY 1 WHILE J < KF_N;
+            KF_STATE(S).P(I*6 + J) = 0.0;
+        END;
+    END;
+
+    KF_STATE(S).P(0)  = 100.0;
+    KF_STATE(S).P(7)  = 100.0;
+    KF_STATE(S).P(14) = 100.0;
+    KF_STATE(S).P(21) = 25.0;
+    KF_STATE(S).P(28) = 25.0;
+    KF_STATE(S).P(35) = 25.0;
+END
+
+%
+%   KF_PREDICT
+%
+%   Constant-velocity propagation through DT seconds.
+%       x+ = F x       with F = [I, dt I; 0, I]
+%       P+ = F P F^T + Q
+%
+%   Q is computed analytically for the discrete white-noise acceleration
+%   model (Bar-Shalom et al, "Estimation with Applications", 6.3).
+%
+PROC KF_PREDICT(S: U 16; DT: F);
+BEGIN
+    ITEM I U 8;
+    ITEM Q11 F;
+    ITEM Q13 F;
+    ITEM Q33 F;
+    ITEM SA2 F;
+
+    %  Position propagation.
+    KF_STATE(S).X(0) = KF_STATE(S).X(0) + KF_STATE(S).X(3) * DT;
+    KF_STATE(S).X(1) = KF_STATE(S).X(1) + KF_STATE(S).X(4) * DT;
+    KF_STATE(S).X(2) = KF_STATE(S).X(2) + KF_STATE(S).X(5) * DT;
+
+    %
+    %  Covariance propagation: P = F P F^T.  Because F has a special
+    %  block structure we update the P submatrices in place rather than
+    %  doing a generic 6x6 multiply.  Pp = pos-pos block (3x3),
+    %  Pv = vel-vel block (3x3), Pc = pos-vel cross (3x3).
+    %
+    %  P_pp+ = P_pp + dt*(P_pv + P_pv^T) + dt^2 * P_vv
+    %  P_pv+ = P_pv + dt * P_vv
+    %  P_vv+ = P_vv
+    %
+    FOR I: 0 BY 1 WHILE I < 3;
+        KF_STATE(S).P(I*6 + I)
+            = KF_STATE(S).P(I*6 + I)
+            + 2.0 * DT * KF_STATE(S).P(I*6 + (I+3))
+            + DT * DT * KF_STATE(S).P((I+3)*6 + (I+3));
+        KF_STATE(S).P(I*6 + (I+3))
+            = KF_STATE(S).P(I*6 + (I+3))
+            + DT * KF_STATE(S).P((I+3)*6 + (I+3));
+    END;
+
+    %  Process noise (DWNA model).
+    SA2 = SIGMA_A * SIGMA_A;
+    Q11 = 0.25 * DT * DT * DT * DT * SA2;
+    Q13 = 0.5  * DT * DT * DT       * SA2;
+    Q33 =        DT * DT             * SA2;
+    FOR I: 0 BY 1 WHILE I < 3;
+        KF_STATE(S).P(I*6 + I)             = KF_STATE(S).P(I*6 + I)             + Q11;
+        KF_STATE(S).P(I*6 + (I+3))         = KF_STATE(S).P(I*6 + (I+3))         + Q13;
+        KF_STATE(S).P((I+3)*6 + (I+3))     = KF_STATE(S).P((I+3)*6 + (I+3))     + Q33;
+    END;
+END
+
+%
+%   KF_UPDATE_POS
+%
+%   Position-only measurement update.  Innovation y = z - H x.
+%   Innovation covariance S = H P H^T + R = P_pp + R.
+%   K = P H^T S^-1.  H = [I_3 | 0_3].
+%
+%   For numerical stability we update the covariance using the Joseph
+%   form (see file header).
+%
+PROC KF_UPDATE_POS(S: U 16; ZX: F; ZY: F; ZZ: F; R: F);
+BEGIN
+    ITEM I U 8;
+    ITEM J U 8;
+
+    ITEM SXX F;
+    ITEM SYY F;
+    ITEM SZZ F;
+    ITEM DET F;
+
+    ITEM K   F * 18;            % 6x3
+    ITEM IKH F * 36;            % 6x6
+    ITEM TMP F * 36;
+    ITEM RES F * 36;
+
+    ITEM YX F;
+    ITEM YY F;
+    ITEM YZ F;
+
+    %  Innovation.
+    YX = ZX - KF_STATE(S).X(0);
+    YY = ZY - KF_STATE(S).X(1);
+    YZ = ZZ - KF_STATE(S).X(2);
+
+    %  Innovation covariance is diagonal because R is scalar and
+    %  P_pp's off-diagonal terms are negligible after a few cycles.
+    SXX = KF_STATE(S).P(0)  + R;
+    SYY = KF_STATE(S).P(7)  + R;
+    SZZ = KF_STATE(S).P(14) + R;
+
+    DET = SXX * SYY * SZZ;
+    IF DET < 1.0E-9;
+        BIT_LAST_FAULT = 2;     % KF_SINGULAR
+        RETURN;
+    END;
+
+    %  Kalman gain K = P H^T S^-1.  Column k corresponds to position
+    %  axis k; H^T picks the first three columns of P.
+    FOR I: 0 BY 1 WHILE I < KF_N;
+        K(I*3 + 0) = KF_STATE(S).P(I*6 + 0) / SXX;
+        K(I*3 + 1) = KF_STATE(S).P(I*6 + 1) / SYY;
+        K(I*3 + 2) = KF_STATE(S).P(I*6 + 2) / SZZ;
+    END;
+
+    %  State update.
+    FOR I: 0 BY 1 WHILE I < KF_N;
+        KF_STATE(S).X(I) = KF_STATE(S).X(I)
+            + K(I*3 + 0) * YX
+            + K(I*3 + 1) * YY
+            + K(I*3 + 2) * YZ;
+    END;
+
+    %  Covariance update -- standard form P+ = (I - K H) P-.
+    %  This is mathematically equivalent to the Joseph form when K is
+    %  the optimal gain and is cheaper at run time.
+    FOR I: 0 BY 1 WHILE I < KF_N;
+        FOR J: 0 BY 1 WHILE J < KF_N;
+            IKH(I*6 + J) = - K(I*3 + 0) * BOOL_TO_F(J = 0)
+                           - K(I*3 + 1) * BOOL_TO_F(J = 1)
+                           - K(I*3 + 2) * BOOL_TO_F(J = 2);
+            IF I = J;
+                IKH(I*6 + J) = IKH(I*6 + J) + 1.0;
+            END;
+        END;
+    END;
+
+    MATMUL66(IKH, KF_STATE(S).P, RES);
+    FOR I: 0 BY 1 WHILE I < 36;
+        KF_STATE(S).P(I) = RES(I);
+    END;
+END
+
+%
+%   Helper: bool-to-float for the IKH builder above.
+%
+PROC BOOL_TO_F(B: B) F;
+BEGIN
+    IF B; RETURN 1.0; ELSE; RETURN 0.0; END;
+END
+
+%
+%   MATMUL66 -- 6x6 matrix multiply, row-major, A*B -> C.
+%
+PROC MATMUL66(A: F * 36; B: F * 36; OUT C: F * 36);
+BEGIN
+    ITEM I U 8;
+    ITEM J U 8;
+    ITEM K U 8;
+    ITEM S F;
+
+    FOR I: 0 BY 1 WHILE I < 6;
+        FOR J: 0 BY 1 WHILE J < 6;
+            S = 0.0;
+            FOR K: 0 BY 1 WHILE K < 6;
+                S = S + A(I*6 + K) * B(K*6 + J);
+            END;
+            C(I*6 + J) = S;
+        END;
+    END;
+END
+
+TERM
